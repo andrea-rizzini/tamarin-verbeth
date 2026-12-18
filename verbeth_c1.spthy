@@ -1,0 +1,332 @@
+theory Verbeth_C1
+begin
+
+/*
+  Verbeth, Construction 1 (trial decryption): handshake HS + HSR.
+  Source: the paper's algorithms SendHS, ScanHS (Construction 1), RespondHS and MatchHSR
+  (the last two are shared with Construction 2).
+
+  Flags (pass with -D):
+    CHECK : in MatchHSR Alice checks that the HSR sender is the peer she wrote to (a_r == a_p);
+            this check is now part of MatchHSR in the paper
+    CTX   : identities are bound into the session secret: sigma_hyb = KDF(DH, ss_kem, a_s, a_r)
+
+  Recommended configuration (all lemmas verified, ~20 s in total):
+    tamarin-prover --prove -D=CHECK -D=CTX verbeth_c1.spthy
+  Attack traces:
+    tamarin-prover --prove=uks_variant_B verbeth_c1.spthy                    (no CHECK)
+    tamarin-prover --prove=uks_responder_kem_leak -D=CHECK verbeth_c1.spthy  (CHECK, no CTX)
+  Interactive:
+    tamarin-prover interactive -D=CHECK -D=CTX .
+
+  Main abstractions (to be stated in the paper):
+    - perfect cryptography (Dolev-Yao): no key commitment, KEM robustness, etc.
+    - ML-KEM as a symbolic KEM, without implicit rejection
+    - the ledger is a public, permanent log; an event's sender cannot be forged
+      without the wallet key (no relayers)
+    - one registration per agent, no key rotation
+    - pk_cls_r (RK) is output in clear: it is the header of the first MSG
+*/
+
+builtins: diffie-hellman, signing, hashing, symmetric-encryption
+
+// Symbolic ML-KEM: encaps(k, pk) is the ciphertext encapsulating k to pk.
+// Two copies with distinct symbols: one for the long-term envelope key (C_reg) and one
+// for the ephemeral handshake KEM key in msg_eph. This is a proof-engineering choice:
+// with a single symbol, the adversary can put someone's long-term key in msg_eph, so
+// Bob's ct_kem looks like a fresh HS envelope, Bob answers it with another ct_kem, and
+// the proof search never ends. The split loses no attacks: the adversary can always
+// encapsulate a key of its own choice to any public key, so feeding it Bob's ct_kem
+// instead gives it nothing new.
+
+functions: kempk/1, encaps/2, decaps/2          // long-term (envelope)
+equations: decaps(sk, encaps(k, kempk(sk))) = k
+
+functions: ekempk/1, eencaps/2, edecaps/2       // ephemeral (handshake)
+equations: edecaps(sk, eencaps(k, ekempk(sk))) = k
+
+// AEAD with associated data: opens only with the same key and the same AD
+functions: aeadEnc/3, aeadDec/3
+equations: aeadDec(k, aeadEnc(k, m, ad), ad) = m
+
+// Session secret sigma_hyb (with CTX, identities enter the derivation)
+#ifdef CTX
+macros: sigmaHyb(dh, ss, s, r) = h(<'hyb', dh, ss, s, r>) // for a possible second fix to UKS
+#else
+macros: sigmaHyb(dh, ss, s, r) = h(<'hyb', dh, ss>)
+#endif
+
+
+// =====================================================================
+// Infrastructure: accounts, keys, C_reg registry, ledger
+// =====================================================================
+
+// Each user has: a wallet (EOA) key, an Ed25519 signing key, a long-term ML-KEM key (C_reg)
+rule Register:
+    [ Fr(~w), Fr(~sk), Fr(~kem) ]
+  --[ Register($A) ]->
+    [ !Ltk($A, ~w, ~sk, ~kem),
+      !WalletPk($A, pk(~w)),            // address a_A is bound to the wallet public key
+      !RegKEM($A, kempk(~kem)),         // C_reg: a_A -> pk_KEM-lt
+      Out(<$A, pk(~w), pk(~sk), kempk(~kem)>) ]
+
+// Full compromise: the user becomes dishonest (e.g. Eve); the adversary gets all their keys
+// and can publish events from their account
+rule Corrupt:
+    [ !Ltk(A, w, sk, kem) ]
+  --[ Corrupt(A) ]->
+    [ Out(<w, sk, kem>), !Dishonest(A) ]
+
+// Leak of the long-term ML-KEM key only (per the paper, it "only" protects the envelope)
+rule RevealKEM:
+    [ !Ltk(A, w, sk, kem) ]
+  --[ RevealKEM(A) ]->
+    [ Out(kem) ]
+
+// The adversary publishes any event, but only from a dishonest account
+rule Adv_Post:
+    [ In(payload), !Dishonest(A), Fr(~pos) ]
+  --[ AdvPost(A) ]->
+    [ !Ev(~pos, A, payload), Out(~pos) ]
+
+// Ledger: !Ev(pos, sender, payload) is permanent and readable by everyone.
+// Honest events are created directly by the protocol rules (sender = the tx signer).
+
+
+// =====================================================================
+// HS: Alice (s) writes to Bob (r)   --  Alg. SendHS
+// =====================================================================
+
+rule S_SendHS:
+  let A      = 'g'^~a
+      kemPkA = ekempk(~kemSkA)
+      msgEph = <A, kemPkA>
+      ctEnv  = encaps(~kEnv, pkKEMr)
+      sigS   = sign(<'hs', $S, $R, msgEph>, sk)                 // sigma_s = Sign(sk_SIG_s, a_s || a_r || msg_eph)
+      piS    = sign(<'bind', $S, pk(sk)>, w)                   // pi_s: the wallet of a_s certifies pk_SIG_s
+      body   = <msgEph, pk(sk), piS, sigS>
+      C      = aeadEnc(~kEnv, body, <$S, $R>)                   // AD = a_s || a_r
+  in
+    [ Fr(~a), Fr(~kemSkA), Fr(~kEnv), Fr(~pos),
+      !Ltk($S, w, sk, kem), !RegKEM($R, pkKEMr) ]
+  --[ StartI($S, $R, msgEph),
+      EphKeys(~a, ~kemSkA) ]->                                 // helper action for lemma eph_secret
+    [ St_I($S, $R, ~a, ~kemSkA),                                // pending handshake (a_p = $R, state_p)
+      !Ev(~pos, $S, <'ev_hs', ctEnv, C>),
+      Out(<~pos, $S, <'ev_hs', ctEnv, C>>) ]
+
+
+// =====================================================================
+// Bob finds the HS and responds   --  Alg. ScanHS + RespondHS
+// =====================================================================
+
+rule R_ScanAndRespond:
+  let msgEph = <A, kemPkA>
+      // --- RespondHS ---
+      R      = 'g'^~tag                                        // tag keypair (sk_tag, R)
+      RK     = 'g'^~rk                                         // ratchet key pk_cls_r
+      ctKem  = eencaps(~ssKem, kemPkA)
+      sigma  = sigmaHyb(A^~rk, ~ssKem, S, $R)
+      tau    = h(<'hsr', ~ssKem, A^~tag>)                       // tau = Kec(HKDF(ss_kem, DH(sk_tag, A), hsr))
+      piR    = sign(<'bind', $R, pk(skR)>, wR)
+      E      = 'g'^~e                                          // ephemeral of the box Enc(pk_cls_s, .)
+      ct     = senc(<RK, ctKem, pk(skR), piR>, h(<'box', A^~e>))
+  in
+    [ // --- ScanHS: read an HS from the ledger and trial-decrypt it ---
+      // The pattern only matches if: the envelope opens with Bob's KEM key, the AEAD opens
+      // with AD = (event sender, Bob's OWN address), sigma_s verifies on (sender, Bob, msgEph)
+      // under pk_SIG_s, and pi_s binds pk_SIG_s to the sender's wallet (IDVerify).
+      !Ev(pos, S, <'ev_hs', encaps(kEnv, kempk(kemR)),
+                   aeadEnc(kEnv, <msgEph, pk(skS),
+                                  sign(<'bind', S, pk(skS)>, wS),          // pi_s
+                                  sign(<'hs', S, $R, msgEph>, skS)>,      // sigma_s
+                           <S, $R>)>),
+      !Ltk($R, wR, skR, kemR),
+      !WalletPk(S, pk(wS)),
+      Fr(~tag), Fr(~rk), Fr(~ssKem), Fr(~e), Fr(~pos2) ]
+  --[ ProcessHS($R, pos),                                      // dedup by event position
+      RespKem(~ssKem, kemPkA),                                 // helper action for lemma resp_kem_secret
+      AcceptR($R, S, msgEph, sigma) ]->
+    [ !Ev(~pos2, $R, <'ev_hsr', tau, R, E, ct>),                 // HSR = (tau, a_r, R, ct)
+      Out(<~pos2, $R, <'ev_hsr', tau, R, E, ct>>),
+      Out(RK) ]                                                // pk_cls_r is public later: header of the first MSG
+
+
+// =====================================================================
+// Alice matches the HSR   --  Alg. MatchHSR
+// =====================================================================
+
+// The pattern only matches if the box opens with a, ct_kem decapsulates with Alice's
+// ephemeral KEM key, and pi_r binds pk_SIG_r to the HSR sender's wallet (IDVerify(a_r, pi_r)).
+// tau' == tau is checked with Eq.
+#ifdef CHECK
+// With the check: the HSR sender must be $P, the peer Alice wrote to
+rule S_MatchHSR:
+  let msgEph = <'g'^~a, ekempk(~kemSkA)>
+      sigma  = sigmaHyb(RK^~a, ssKem, $S, $P)
+  in
+    [ St_I($S, $P, ~a, ~kemSkA),
+      !Ev(pos2, $P, <'ev_hsr', tau, R, E,
+                     senc(<RK, eencaps(ssKem, ekempk(~kemSkA)), pk(skR),
+                           sign(<'bind', $P, pk(skR)>, wR)>,
+                          h(<'box', E^~a>))>),
+      !WalletPk($P, pk(wR)) ]
+  --[ Eq(tau, h(<'hsr', ssKem, R^~a>)),                         // tau' == tau
+      AcceptI($S, $P, msgEph, sigma) ]->
+    [ ]
+#else
+// Without the check (MatchHSR before the fix): accepts a valid HSR from any sender Rr
+rule S_MatchHSR:
+  let msgEph = <'g'^~a, ekempk(~kemSkA)>
+      sigma  = sigmaHyb(RK^~a, ssKem, $S, $P)
+  in
+    [ St_I($S, $P, ~a, ~kemSkA),
+      !Ev(pos2, Rr, <'ev_hsr', tau, R, E,
+                     senc(<RK, eencaps(ssKem, ekempk(~kemSkA)), pk(skR),
+                           sign(<'bind', Rr, pk(skR)>, wR)>,
+                          h(<'box', E^~a>))>),
+      !WalletPk(Rr, pk(wR)) ]
+  --[ Eq(tau, h(<'hsr', ssKem, R^~a>)),                         // tau' == tau
+      AcceptI($S, $P, msgEph, sigma) ]->
+    [ ]
+#endif
+
+
+// =====================================================================
+// Restrictions
+// =====================================================================
+
+restriction Equality:
+  "All a b #i. Eq(a, b) @ i ==> a = b"
+
+// Each address registers only once
+restriction OneRegistration:
+  "All A #i #j. Register(A) @ i & Register(A) @ j ==> #i = #j"
+
+// Bob processes each HS event at most once (position check)
+restriction ProcessOnce:
+  "All R p #i #j. ProcessHS(R, p) @ i & ProcessHS(R, p) @ j ==> #i = #j"
+
+
+// =====================================================================
+// Lemmas
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// Helper lemmas: easy facts, proved once and then reused by the other proofs
+// (otherwise Tamarin re-derives them in every branch and runs out of memory)
+// ---------------------------------------------------------------------
+
+// Alice's ephemeral secrets (DH a, ML-KEM secret key) never leave her state
+lemma eph_secret [reuse]:
+  "All a ks #i #j. EphKeys(a, ks) @ i & KU(a) @ j ==> F"
+
+lemma eph_kem_secret [reuse]:
+  "All a ks #i #j. EphKeys(a, ks) @ i & KU(ks) @ j ==> F"
+
+// Bob's ss_kem is known only if the adversary knows the secret key of the
+// ephemeral KEM key Bob encapsulated to (i.e. the HS came from the adversary)
+lemma resp_kem_secret [reuse, use_induction]:
+  "All ss pkA #i #j.
+      RespKem(ss, pkA) @ i & KU(ss) @ j
+    ==> Ex sk #k. pkA = ekempk(sk) & KU(sk) @ k & #k < #j"
+
+// ---------------------------------------------------------------------
+// Main lemmas
+// ---------------------------------------------------------------------
+
+// Sanity check: two DISTINCT honest agents complete the handshake, Bob first,
+// and end with the same secret
+lemma executable: exists-trace
+  "Ex S R m k #i #j.
+      AcceptI(S, R, m, k) @ i & AcceptR(R, S, m, k) @ j
+    & not (S = R) & #j < #i
+    & not (Ex A #c. Corrupt(A) @ c)
+    & not (Ex A #c. RevealKEM(A) @ c)"
+
+// Secrecy of sigma_hyb, with Alice and her intended peer honest
+lemma secrecy:
+  "All S P m k #i.
+      AcceptI(S, P, m, k) @ i
+    & not (Ex #c. Corrupt(S) @ c)
+    & not (Ex #c. Corrupt(P) @ c)
+    & not (Ex #c. RevealKEM(P) @ c)
+    ==> not (Ex #j. K(k) @ j)"
+
+// Secrecy even if the peer's long-term ML-KEM key leaks
+// (the paper says it only protects the envelope)
+lemma secrecy_kem_leak:
+  "All S P m k #i.
+      AcceptI(S, P, m, k) @ i
+    & not (Ex #c. Corrupt(S) @ c)
+    & not (Ex #c. Corrupt(P) @ c)
+    ==> not (Ex #j. K(k) @ j)"
+
+// Forward secrecy: full compromise AFTER acceptance does not reveal sigma_hyb
+lemma forward_secrecy:
+  "All S P m k #i.
+      AcceptI(S, P, m, k) @ i
+    & not (Ex #c. Corrupt(S) @ c & #c < #i)
+    & not (Ex #c. Corrupt(P) @ c & #c < #i)
+    & not (Ex #c. RevealKEM(P) @ c & #c < #i)
+    ==> not (Ex #j. K(k) @ j)"
+
+// Replay: each Bob session with Alice matches exactly ONE HS sent by Alice to Bob,
+// and Bob never accepts the same msg_eph from Alice twice (injective agreement).
+// Note: the same msg_eph CAN be accepted by another responder under ANOTHER claimed sender:
+// a dishonest recipient (Eve) opens Alice's HS and re-signs msg_eph to Bob as her own.
+// That is the first half of UKS variant B, and lemma uks_variant_B below captures it.
+lemma injective_agreement_responder:
+  "All R S m k #i.
+      AcceptR(R, S, m, k) @ i
+    & not (Ex #c. Corrupt(S) @ c)
+    ==> (Ex #j. StartI(S, R, m) @ j & #j < #i)
+      & not (Ex k2 #i2. AcceptR(R, S, m, k2) @ i2 & not (#i2 = #i))"
+
+// Responder authentication, even with ALICE's keys compromised (covers KCI)
+lemma agreement_initiator_KCI:
+  "All S P m k #i.
+      AcceptI(S, P, m, k) @ i
+    & not (Ex #c. Corrupt(P) @ c)
+    & not (Ex #c. RevealKEM(P) @ c)
+    ==> (Ex #j. AcceptR(P, S, m, k) @ j)"
+
+// No UKS: if an honest initiator and an honest responder hold the same secret,
+// they agree on each other's identity. The peer's long-term KEM key may leak.
+// Expected: false with CHECK only (see uks_responder_kem_leak), holds with CHECK + CTX.
+lemma no_UKS:
+  "All S P R2 S2 m m2 k #i #j.
+      AcceptI(S, P, m, k) @ i
+    & AcceptR(R2, S2, m2, k) @ j
+    & not (Ex #c. Corrupt(S) @ c)
+    & not (Ex #c. Corrupt(R2) @ c)
+    ==> (R2 = P & S2 = S)"
+
+
+// Responder-side UKS: P's long-term KEM key leaks, Eve opens Alice's envelope,
+// re-signs msg_eph to P as her own HS; P answers from its own account, so Alice
+// (even with CHECK) accepts, but P believes it talks to Eve, not to Alice.
+// Expected: trace found with CHECK, no trace with CHECK + CTX.
+lemma uks_responder_kem_leak: exists-trace
+  "Ex S P S2 m m2 k #i #j.
+      AcceptI(S, P, m, k) @ i
+    & AcceptR(P, S2, m2, k) @ j
+    & not (S2 = S)
+    & not (Ex #c. Corrupt(S) @ c)
+    & not (Ex #c. Corrupt(P) @ c)"
+
+// UKS variant B as an attack trace: honest Alice and honest Bob end up with the same
+// session secret, while Alice thinks her peer is P (Eve) and Bob is not P.
+// Expected: trace found without CHECK, no trace with CHECK.
+lemma uks_variant_B: exists-trace
+  "Ex S P R S2 m m2 k #i #j.
+      AcceptI(S, P, m, k) @ i
+    & AcceptR(R, S2, m2, k) @ j
+    & not (R = P)
+    & not (Ex #c. Corrupt(S) @ c)
+    & not (Ex #c. Corrupt(R) @ c)
+    & not (Ex A #c. RevealKEM(A) @ c)"
+
+
+
+end
